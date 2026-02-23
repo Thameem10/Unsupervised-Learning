@@ -4,109 +4,119 @@ import numpy as np
 from pathlib import Path
 
 # ----------------------------
-# Load Model
+# Load Model (thresholds dict)
 # ----------------------------
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR   = Path(__file__).resolve().parent.parent
 model_path = BASE_DIR / "models" / "ship_clustering_model.pkl"
 
-model = joblib.load(model_path)
+model_info = joblib.load(model_path)
 print("Model loaded successfully.")
+print(f"  Type            : {model_info['type']}")
+print(f"  Low  Threshold  : {model_info['low_threshold']:.4f}")
+print(f"  High Threshold  : {model_info['high_threshold']:.4f}")
+
+performance_cols = model_info["performance_cols"]
+low_threshold    = model_info["low_threshold"]
+high_threshold   = model_info["high_threshold"]
+cluster_names    = model_info["cluster_names"]
 
 # ----------------------------
 # Create New Sample Input
-# Replace values with real data
+# Only 5 performance features needed
+# Replace values with real ship data
 # ----------------------------
 
-# Encoding Reference (LabelEncoder order — alphabetical):
-# Ship_Type           : 0=Bulk Carrier, 1=Container Ship, 2=Fish Carrier, 3=Tanker, ...
-# Route_Type          : 0=Coastal, 1=International, 2=Local, ...
-# Engine_Type         : 0=Diesel, 1=Gas Turbine, 2=Steam Turbine, ...
-# Maintenance_Status  : 0=Good, 1=Needs Repair, 2=Under Maintenance, ...
-# Weather_Condition   : 0=Clear, 1=Cloudy, 2=Foggy, 3=Rainy, 4=Stormy, ...
+# NOTE: These values must be STANDARDIZED (scaled)
+# the same way your training data was scaled
+# (StandardScaler was applied in preprocessing).
+# Use 0.0 for any feature to represent an average ship.
+# Positive value = above average, Negative = below average.
 
 new_sample = pd.DataFrame(
     [[
-        1,          # Ship_Type                       
-        1,          # Route_Type                       
-        0,          # Engine_Type                      
-        0,          # Maintenance_Status               
-        17.5,       # Speed_Over_Ground_knots
-        5000.0,     # Engine_Power_kW
-        320.0,      # Distance_Traveled_nm
-        6.5,        # Draft_meters
-        0,          # Weather_Condition                
-        15000.0,    # Cargo_Weight_tons
-        85000.0,    # Operational_Cost_USD
-        120000.0,   # Revenue_per_Voyage_USD
-        24.0,       # Turnaround_Time_hours
-        0.85,       # Efficiency_nm_per_kWh
-        0.6,        # Seasonal_Impact_Score
-        5,          # Weekly_Voyage_Count
-        80.0,       # Average_Load_Percentage
-        6,          # Month                            (1–12)
-        2,          # DayOfWeek                        (0=Monday … 6=Sunday)
-        2,          # Quarter                          (1–4)
-        23,         # WeekOfYear                       (1–52)
-        17.5 / (80.0 + 1e-5),   # Speed_Load_Ratio   (auto-calculated)
-        5 * 80.0                 # Voyage_Intensity    (auto-calculated)
+        0.85,       # Efficiency_nm_per_kWh    (scaled value)
+        0.50,       # Profit_per_Voyage        (scaled value)
+       -0.30,       # Operational_Cost_USD     (scaled value, negative = low cost = good)
+        0.70,       # Average_Load_Percentage  (scaled value)
+       -0.40,       # Turnaround_Time_hours    (scaled value, negative = fast = good)
     ]],
-    columns=[
-        "Ship_Type",
-        "Route_Type",
-        "Engine_Type",
-        "Maintenance_Status",
-        "Speed_Over_Ground_knots",
-        "Engine_Power_kW",
-        "Distance_Traveled_nm",
-        "Draft_meters",
-        "Weather_Condition",
-        "Cargo_Weight_tons",
-        "Operational_Cost_USD",
-        "Revenue_per_Voyage_USD",
-        "Turnaround_Time_hours",
-        "Efficiency_nm_per_kWh",
-        "Seasonal_Impact_Score",
-        "Weekly_Voyage_Count",
-        "Average_Load_Percentage",
-        "Month",
-        "DayOfWeek",
-        "Quarter",
-        "WeekOfYear",
-        "Speed_Load_Ratio",
-        "Voyage_Intensity"
-    ]
+    columns=performance_cols
 )
 
 print("\nInput Sample:")
 print(new_sample.T.rename(columns={0: "Value"}))
 
 # ----------------------------
-# Predict Cluster
+# Calculate Performance Score
+# Same formula used in training:
+#  + Efficiency_nm_per_kWh  → higher = better
+#  + Profit_per_Voyage       → higher = better
+#  - Operational_Cost_USD    → lower  = better
+#  + Average_Load_Percentage → higher = better
+#  - Turnaround_Time_hours   → lower  = better
 # ----------------------------
 
-predicted_cluster = model.predict(new_sample)
+score = (
+      new_sample["Efficiency_nm_per_kWh"].values[0]
+    + new_sample["Profit_per_Voyage"].values[0]
+    - new_sample["Operational_Cost_USD"].values[0]
+    + new_sample["Average_Load_Percentage"].values[0]
+    - new_sample["Turnaround_Time_hours"].values[0]
+)
 
-print("\n" + "="*40)
-print(f"  Predicted Cluster : {predicted_cluster[0]}")
-print("="*40)
+print(f"\nComposite Performance Score : {score:.4f}")
+print(f"  Low  threshold            : < {low_threshold:.4f}  → Low Performance")
+print(f"  Mid  range                : {low_threshold:.4f} to {high_threshold:.4f}  → Average Performance")
+print(f"  High threshold            : ≥ {high_threshold:.4f}  → High Performance")
 
 # ----------------------------
-# Cluster Interpretation
-# (Update labels after analyzing
-#  your cluster summary output)
+# Assign Performance Tier
+# (same logic as train.py)
 # ----------------------------
 
-cluster_labels = {
-    0: "Low Efficiency / High Cost Ships",
-    1: "High Performance Ships",
-    2: "Moderate Load / Coastal Ships",
-    3: "Heavy Cargo / Slow Ships",
-    4: "Lightweight / Fast Ships",
+if score >= high_threshold:
+    predicted_cluster = 2
+elif score >= low_threshold:
+    predicted_cluster = 1
+else:
+    predicted_cluster = 0
+
+tier_name = cluster_names[predicted_cluster]
+
+# ----------------------------
+# Print Result
+# ----------------------------
+
+tier_colors = {
+    0: "🔴",
+    1: "🟡",
+    2: "🟢"
 }
 
-label = cluster_labels.get(predicted_cluster[0], "Unknown Cluster")
-print(f"  Cluster Meaning   : {label}")
-print("="*40)
-print("\nNote: Update cluster_labels dict based on your")
-print("      cluster summary from training output.")
+tier_descriptions = {
+    0: (
+        "High operational cost, low efficiency, slow turnaround.\n"
+        "   → Action : Review fuel consumption and port operations.\n"
+        "   → Focus  : Reduce Operational_Cost and Turnaround_Time."
+    ),
+    1: (
+        "Moderate performance across all metrics.\n"
+        "   → Action : Identify the weakest feature and target it.\n"
+        "   → Focus  : Small improvements can push to High tier."
+    ),
+    2: (
+        "Low cost, high efficiency, high profit — benchmark ship.\n"
+        "   → Action : Use as operational standard for the fleet.\n"
+        "   → Focus  : Maintain current operational practices."
+    )
+}
+
+print("\n" + "="*50)
+print(f"  {tier_colors[predicted_cluster]}  Predicted Cluster  : {predicted_cluster}")
+print(f"  {tier_colors[predicted_cluster]}  Performance Tier   : {tier_name}")
+print(f"  {tier_colors[predicted_cluster]}  Score              : {score:.4f}")
+print("="*50)
+print(f"\n  What this means:")
+print(f"  {tier_descriptions[predicted_cluster]}")
+print("="*50)

@@ -1,221 +1,262 @@
-import time
 import joblib
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from pathlib import Path
-from sklearn.cluster import MiniBatchKMeans
-from sklearn.metrics import (
-    silhouette_score,
-    davies_bouldin_score,
-    calinski_harabasz_score
-)
+from sklearn.metrics import silhouette_score, davies_bouldin_score, calinski_harabasz_score
 from sklearn.decomposition import PCA
 
 from utils import load_data
 
 # ---------------------------------------
-# Load Processed Data
+# Load Data — 5 Performance Features Only
 # ---------------------------------------
 
 df = load_data("Ship_Performance_Processed_Dataset.csv")
-X = df.values  # No target column — unsupervised
 
-print("Dataset Shape:", df.shape)
-print("Features:", df.columns.tolist())
+performance_cols = [
+    "Efficiency_nm_per_kWh",
+    "Profit_per_Voyage",
+    "Operational_Cost_USD",
+    "Average_Load_Percentage",
+    "Turnaround_Time_hours"
+]
 
-# ---------------------------------------
-# Step 1: Find Optimal K (Elbow Method)
-# Fast: using MiniBatchKMeans for speed
-# ---------------------------------------
+BASE_DIR = Path(__file__).resolve().parent.parent
+PLOT_DIR  = BASE_DIR / "data" / "processed"
+MODEL_DIR = BASE_DIR / "models"
+PLOT_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-print("\nFinding optimal K using Elbow Method...")
-
-inertia_list     = []
-silhouette_list  = []
-k_range          = range(2, 11)
-
-elbow_start = time.time()
-
-for k in k_range:
-    kmeans = MiniBatchKMeans(
-        n_clusters=k,
-        random_state=42,
-        batch_size=1024,     # fast mini-batch processing
-        n_init=3,            # reduced from default 10
-        max_iter=100
-    )
-    kmeans.fit(X)
-    inertia_list.append(kmeans.inertia_)
-    sil = silhouette_score(X, kmeans.labels_, sample_size=500, random_state=42)  # sampled for speed
-    silhouette_list.append(sil)
-    print(f"  K={k} | Inertia: {kmeans.inertia_:.2f} | Silhouette: {sil:.4f}")
-
-elbow_time = time.time() - elbow_start
-print(f"\nElbow Search Time: {elbow_time:.2f} seconds")
+X = df[performance_cols].values
+print(f"Using features : {performance_cols}")
+print(f"Dataset Shape  : {X.shape}")
 
 # ---------------------------------------
-# Step 2: Pick Best K (highest silhouette)
+# Step 1: Build Composite Performance Score
+# Each feature contributes based on whether
+# higher or lower = better performance
 # ---------------------------------------
 
-best_k = k_range[np.argmax(silhouette_list)]
-print(f"\nBest K Selected: {best_k} (Silhouette: {max(silhouette_list):.4f})")
+df_seg = df[performance_cols].copy()
 
-# ---------------------------------------
-# Step 3: Train Final Model
-# ---------------------------------------
+# Score Formula:
+#  + Efficiency_nm_per_kWh   → higher = better (more miles per fuel)
+#  + Profit_per_Voyage        → higher = better (more profit)
+#  - Operational_Cost_USD     → lower  = better (less cost)
+#  + Average_Load_Percentage  → higher = better (fuller ship = less waste)
+#  - Turnaround_Time_hours    → lower  = better (faster port operations)
 
-print(f"\nTraining Final MiniBatchKMeans with K={best_k}...")
-train_start = time.time()
-
-final_model = MiniBatchKMeans(
-    n_clusters=best_k,
-    random_state=42,
-    batch_size=1024,
-    n_init=5,
-    max_iter=300
+df_seg["Performance_Score"] = (
+      df_seg["Efficiency_nm_per_kWh"]
+    + df_seg["Profit_per_Voyage"]
+    - df_seg["Operational_Cost_USD"]
+    + df_seg["Average_Load_Percentage"]
+    - df_seg["Turnaround_Time_hours"]
 )
-final_model.fit(X)
 
-train_time = time.time() - train_start
-print(f"Training Time: {train_time:.2f} seconds")
-
-labels = final_model.labels_
+print(f"\nPerformance Score Stats:")
+print(f"  Min   : {df_seg['Performance_Score'].min():.3f}")
+print(f"  Max   : {df_seg['Performance_Score'].max():.3f}")
+print(f"  Mean  : {df_seg['Performance_Score'].mean():.3f}")
+print(f"  Median: {df_seg['Performance_Score'].median():.3f}")
 
 # ---------------------------------------
-# Step 4: Evaluation Metrics
+# Step 2: Assign Tiers Based on Percentiles
+# Bottom 33% → Low Performance
+# Middle 33% → Average Performance
+# Top    33% → High Performance
+# ---------------------------------------
+
+low_threshold  = df_seg["Performance_Score"].quantile(0.33)
+high_threshold = df_seg["Performance_Score"].quantile(0.67)
+
+print(f"\nTier Thresholds:")
+print(f"  Low  Performance : Score < {low_threshold:.3f}  (bottom 33%)")
+print(f"  Avg  Performance : {low_threshold:.3f} ≤ Score < {high_threshold:.3f}  (middle 33%)")
+print(f"  High Performance : Score ≥ {high_threshold:.3f}  (top 33%)")
+
+def assign_tier(score):
+    if score >= high_threshold:
+        return 2    # High Performance
+    elif score >= low_threshold:
+        return 1    # Average Performance
+    else:
+        return 0    # Low Performance
+
+df_seg["Cluster"] = df_seg["Performance_Score"].apply(assign_tier)
+labels = df_seg["Cluster"].values
+
+# ---------------------------------------
+# Step 3: Evaluation Metrics
 # ---------------------------------------
 
 print("\n" + "="*50)
 print("        EVALUATION METRICS")
 print("="*50)
 
-silhouette  = silhouette_score(X, labels, sample_size=1000, random_state=42)
-db_score    = davies_bouldin_score(X, labels)
-ch_score    = calinski_harabasz_score(X, labels)
-inertia     = final_model.inertia_
+sil = silhouette_score(X, labels, sample_size=1000, random_state=42)
+db  = davies_bouldin_score(X, labels)
+ch  = calinski_harabasz_score(X, labels)
 
-print(f"Silhouette Score       : {silhouette:.4f}   (Higher is better | Range: -1 to 1)")
-print(f"Davies-Bouldin Score   : {db_score:.4f}   (Lower is better  | 0 = perfect)")
-print(f"Calinski-Harabasz Score: {ch_score:.4f}   (Higher is better)")
-print(f"Inertia (WCSS)         : {inertia:.4f}   (Lower is better)")
+print(f"Silhouette Score       : {sil:.4f}   (Higher is better | -1 to 1)")
+print(f"Davies-Bouldin Score   : {db:.4f}   (Lower is better  | 0 = perfect)")
+print(f"Calinski-Harabasz Score: {ch:.4f}   (Higher is better)")
 
 # ---------------------------------------
-# Step 5: Underfit / Overfit Diagnosis
+# Step 4: Health Diagnosis
 # ---------------------------------------
 
 print("\n" + "="*50)
 print("        MODEL HEALTH DIAGNOSIS")
 print("="*50)
 
-if silhouette >= 0.5:
+if sil >= 0.5:
     print("✔  Silhouette ≥ 0.5 → Strong, well-separated clusters.")
-elif silhouette >= 0.25:
-    print("⚠  Silhouette 0.25–0.5 → Moderate clusters, may be underfitting.")
+elif sil >= 0.25:
+    print("⚠  Silhouette 0.25–0.5 → Moderate clusters.")
 else:
-    print("✘  Silhouette < 0.25 → Weak clusters → Underfitting detected.")
+    print("✘  Silhouette < 0.25 → Weak clusters.")
 
-if db_score <= 1.0:
-    print("✔  Davies-Bouldin ≤ 1.0 → Clusters are compact and well-separated.")
-elif db_score <= 2.0:
-    print("⚠  Davies-Bouldin 1.0–2.0 → Moderate separation, check K value.")
+if db <= 1.0:
+    print("✔  Davies-Bouldin ≤ 1.0 → Well-separated clusters.")
+elif db <= 2.0:
+    print("⚠  Davies-Bouldin 1.0–2.0 → Moderate separation.")
 else:
-    print("✘  Davies-Bouldin > 2.0 → Poor separation → Underfitting detected.")
+    print("✘  Davies-Bouldin > 2.0 → Poor separation.")
 
-if ch_score >= 1000:
+if ch >= 1000:
     print("✔  Calinski-Harabasz ≥ 1000 → Dense, well-defined clusters.")
-elif ch_score >= 200:
-    print("⚠  Calinski-Harabasz 200–1000 → Acceptable but improvable.")
+elif ch >= 200:
+    print("⚠  Calinski-Harabasz 200–1000 → Acceptable.")
 else:
-    print("✘  Calinski-Harabasz < 200 → Poorly defined clusters → Underfitting.")
-
-print("\nNote: Unsupervised models don't 'overfit' like supervised models.")
-print("      Overfitting equivalent = Too many clusters (K too high), each")
-print("      cluster has very few points with no real-world meaning.")
-
-if best_k >= 8:
-    print("⚠  K is high — consider reducing K to avoid over-segmentation.")
-else:
-    print("✔  K is in healthy range.")
+    print("✘  Calinski-Harabasz < 200 → Poorly defined clusters.")
 
 # ---------------------------------------
-# Step 6: Cluster Summary
+# Step 5: Cluster Summary
 # ---------------------------------------
 
 print("\n" + "="*50)
 print("        CLUSTER SUMMARY")
 print("="*50)
 
-df_result = df.copy()
-df_result["Cluster"] = labels
+cluster_names = {0: "Low Performance", 1: "Average Performance", 2: "High Performance"}
 
-cluster_summary = df_result.groupby("Cluster").agg(["mean", "count"]).round(3)
-print(f"\nCluster Sizes:\n{df_result['Cluster'].value_counts().sort_index()}")
-print(f"\nCluster Means (first 5 features):\n{df_result.groupby('Cluster')[df.columns[:5].tolist()].mean().round(3)}")
+print(f"\nCluster Sizes:")
+for cluster_id, count in df_seg["Cluster"].value_counts().sort_index().items():
+    pct = count / len(df_seg) * 100
+    print(f"  Cluster {cluster_id} ({cluster_names[cluster_id]}): {count} ships ({pct:.1f}%)")
+
+print(f"\nCluster Means (performance features):")
+summary = df_seg.groupby("Cluster")[performance_cols].mean().round(3)
+summary.index = [f"{i} - {cluster_names[i]}" for i in summary.index]
+print(summary)
+
+print(f"\nWhat each cluster means:")
+print(f"  Cluster 0 — Low Performance  : High cost, low efficiency, slow turnaround")
+print(f"  Cluster 1 — Average Perf.    : Moderate across all metrics")
+print(f"  Cluster 2 — High Performance : Low cost, high efficiency, high profit")
 
 # ---------------------------------------
-# Step 7: Elbow Plot + Silhouette Plot
+# Step 6: Performance Score Distribution
 # ---------------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-PLOT_DIR = BASE_DIR / "data" / "processed"
-PLOT_DIR.mkdir(parents=True, exist_ok=True)
+plt.figure(figsize=(10, 5))
+colors_map = {0: "tomato", 1: "gold", 2: "mediumseagreen"}
+tier_labels = {0: "Low (0)", 1: "Average (1)", 2: "High (2)"}
 
-fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+for tier in [0, 1, 2]:
+    subset = df_seg[df_seg["Cluster"] == tier]["Performance_Score"]
+    plt.hist(subset, bins=40, alpha=0.65,
+             color=colors_map[tier], label=tier_labels[tier], edgecolor="white")
 
-# Elbow Curve
-axes[0].plot(list(k_range), inertia_list, marker="o", color="steelblue", linewidth=2)
-axes[0].axvline(x=best_k, color="red", linestyle="--", label=f"Best K={best_k}")
-axes[0].set_title("Elbow Method (Inertia vs K)")
-axes[0].set_xlabel("Number of Clusters (K)")
-axes[0].set_ylabel("Inertia (WCSS)")
-axes[0].legend()
-axes[0].grid(True, alpha=0.3)
-
-# Silhouette Curve
-axes[1].plot(list(k_range), silhouette_list, marker="s", color="darkorange", linewidth=2)
-axes[1].axvline(x=best_k, color="red", linestyle="--", label=f"Best K={best_k}")
-axes[1].set_title("Silhouette Score vs K")
-axes[1].set_xlabel("Number of Clusters (K)")
-axes[1].set_ylabel("Silhouette Score")
-axes[1].legend()
-axes[1].grid(True, alpha=0.3)
-
+plt.axvline(low_threshold,  color="orange", linestyle="--", linewidth=1.5,
+            label=f"Low→Avg threshold ({low_threshold:.2f})")
+plt.axvline(high_threshold, color="green",  linestyle="--", linewidth=1.5,
+            label=f"Avg→High threshold ({high_threshold:.2f})")
+plt.title("Performance Score Distribution by Tier")
+plt.xlabel("Composite Performance Score")
+plt.ylabel("Number of Ships")
+plt.legend()
+plt.grid(True, alpha=0.3)
 plt.tight_layout()
-plt.savefig(PLOT_DIR / "elbow_silhouette.png", dpi=150)
+plt.savefig(PLOT_DIR / "performance_score_distribution.png", dpi=150)
 plt.close()
-print("\n✔ Elbow + Silhouette plot saved.")
+print("\n✔ Performance score distribution plot saved.")
 
 # ---------------------------------------
-# Step 8: PCA Cluster Visualization
+# Step 7: Cluster Visualization (2D PCA)
+# PCA only for plotting — not for training
 # ---------------------------------------
 
-pca = PCA(n_components=2, random_state=42)
-X_pca = pca.fit_transform(X)
+pca_plot = PCA(n_components=2, random_state=42)
+X_plot   = pca_plot.fit_transform(X)
 
-plt.figure(figsize=(9, 6))
-scatter = plt.scatter(X_pca[:, 0], X_pca[:, 1], c=labels, cmap="tab10", alpha=0.6, s=15)
-plt.colorbar(scatter, label="Cluster")
-plt.title(f"Cluster Visualization (PCA 2D) | K={best_k}")
-plt.xlabel("PCA Component 1")
-plt.ylabel("PCA Component 2")
+plt.figure(figsize=(10, 7))
+for tier in [0, 1, 2]:
+    mask = labels == tier
+    plt.scatter(X_plot[mask, 0], X_plot[mask, 1],
+                c=colors_map[tier],
+                label=f"Cluster {tier}: {cluster_names[tier]} ({mask.sum()})",
+                alpha=0.6, s=15)
+
+plt.title("Ship Performance Clusters (2D View) | Rule-Based Segmentation")
+plt.xlabel("Component 1")
+plt.ylabel("Component 2")
+plt.legend(loc="best", fontsize=9)
 plt.tight_layout()
 plt.savefig(PLOT_DIR / "cluster_pca.png", dpi=150)
 plt.close()
-print("✔ PCA cluster visualization saved.")
+print("✔ Cluster visualization saved.")
+
+# ---------------------------------------
+# Step 8: Feature Boxplots per Cluster
+# Shows what makes each cluster different
+# ---------------------------------------
+
+fig, axes = plt.subplots(1, 5, figsize=(18, 5))
+fig.suptitle("Feature Distribution per Performance Tier", fontsize=13)
+
+for i, col in enumerate(performance_cols):
+    data_by_tier = [
+        df_seg[df_seg["Cluster"] == tier][col].values
+        for tier in [0, 1, 2]
+    ]
+    bp = axes[i].boxplot(data_by_tier,
+                         patch_artist=True,
+                         tick_labels=["Low", "Avg", "High"])
+    for patch, color in zip(bp["boxes"], ["tomato", "gold", "mediumseagreen"]):
+        patch.set_facecolor(color)
+    axes[i].set_title(col.replace("_", "\n"), fontsize=8)
+    axes[i].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig(PLOT_DIR / "feature_boxplots.png", dpi=150)
+plt.close()
+print("✔ Feature boxplots saved.")
 
 # ---------------------------------------
 # Step 9: Save Model + Labeled Data
 # ---------------------------------------
 
-MODEL_DIR = BASE_DIR / "models"
-MODEL_DIR.mkdir(parents=True, exist_ok=True)
+# Save the thresholds as the "model"
+# (so predict.py can use same logic)
+model_info = {
+    "type"             : "rule_based_segmentation",
+    "performance_cols" : performance_cols,
+    "low_threshold"    : low_threshold,
+    "high_threshold"   : high_threshold,
+    "cluster_names"    : cluster_names
+}
 
-joblib.dump(final_model, MODEL_DIR / "ship_clustering_model.pkl")
+joblib.dump(model_info, MODEL_DIR / "ship_clustering_model.pkl")
+print("✔ Model (thresholds) saved.")
+
+df_result = df.copy()
+df_result["Cluster"]           = labels
+df_result["Performance_Tier"]  = df_seg["Cluster"].map(cluster_names)
+df_result["Performance_Score"] = df_seg["Performance_Score"].values
 df_result.to_csv(PLOT_DIR / "Ship_Performance_Clustered.csv", index=False)
+print("✔ Clustered data saved.")
 
-total_time = elbow_time + train_time
-print(f"\n✔ Model saved to: models/ship_clustering_model.pkl")
-print(f"✔ Clustered data saved to: data/processed/Ship_Performance_Clustered.csv")
-print(f"\nTotal Time (Elbow Search + Training): {total_time:.2f} seconds")
 print("\nDone!")
