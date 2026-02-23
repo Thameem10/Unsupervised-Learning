@@ -18,7 +18,7 @@ from utils import load_data
 # Load Processed Data
 # ---------------------------------------
 
-df = load_data("Ship_Performance_Dataset.csv")
+df = load_data("Ship_Performance_Processed_Dataset.csv")
 X = df.values  # No target column — unsupervised
 
 print("Dataset Shape:", df.shape)
